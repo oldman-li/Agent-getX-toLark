@@ -1,0 +1,18 @@
+[project]
+name = "ai-news-feishu-workflow"
+version = "0.2.0"
+description = "Collect practical AI news from RSS, X API, and a logged-in browser timeline, then deliver structured Feishu digests."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "wenke" }
+]
+keywords = ["ai-news", "feishu", "lark", "rss", "x", "automation"]
+dependencies = []
+
+[project.scripts]
+ai-news-workflow = "ai_news_workflow.cli:main"
+
+[tool.py_compile_check]
+description = "This project intentionally uses the Python standard library plus external CLIs."
