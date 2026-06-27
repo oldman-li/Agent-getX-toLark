@@ -5,6 +5,7 @@ This workflow collects practical AI news from RSS feeds or the logged-in X home 
 ## Files
 
 - `ai_x_news_workflow.py`: RSS collector, Kimi WebBridge X collector, full-text fetcher, deduper, Feishu Base writer, optional Feishu doc creator, and Feishu sender.
+- `minimax_processor.py`: MiniMax OpenAI-compatible API adapter for AI summaries and conservative Feishu-doc body formatting.
 - `config.rss.example.env`: environment variable template.
 - `com.local.ai-x-news.plist`: macOS `launchd` hourly schedule template.
 
@@ -71,7 +72,7 @@ Each Feishu notification item is formatted as:
 
 - Header: `X资讯（时间）`
 - `No.1`, `No.2`, etc.
-- `1. 【标题】`
+- `1. 【标题】`, linked to the generated Feishu cloud document when available
 - `2. 【AI摘要】:`, at least about 200 characters when enough article text is available
 - `3. 【信息标签】：`, generated from the title, summary, and extracted article body
 
@@ -106,6 +107,38 @@ OUTPUT_LIMIT=3
 ```
 
 It uses your real browser session, opens X Home, keeps scrolling when needed until it finds up to 3 complete items, skips video posts, accepts posts with readable Article cards or ordinary long posts, opens the article/status page to extract full text, records sent links in SQLite, writes full records to Feishu Base when configured, and then sends the digest to Feishu when `FEISHU_WEBHOOK_URL` is configured.
+
+Debug one X status extraction:
+
+```bash
+python3 /Users/wenke/Desktop/Code/temp/ai_x_news_workflow.py --env-file /Users/wenke/Desktop/Code/temp/.env --debug-x-status-url 'https://x.com/yunxi0623/status/2070816412088807594'
+```
+
+## MiniMax AI Processing
+
+MiniMax is optional. When `MINIMAX_API_KEY` is set, the workflow asks MiniMax to produce the AI summary and a Feishu-doc-ready `doc_body`. Summary generation and doc-body formatting are separate API calls, so one failure only falls back that one field. The `doc_body` prompt is intentionally conservative: it asks MiniMax to preserve the original article content and order while only improving line breaks, sections, and list formatting. Without the key, it falls back to the local rule-based summary and original extracted body.
+
+```bash
+MINIMAX_ENABLE=1
+MINIMAX_API_KEY=...
+MINIMAX_API_URL=https://api.minimaxi.com/v1/chat/completions
+MINIMAX_MODEL=MiniMax-M3
+MINIMAX_TIMEOUT=90
+MINIMAX_REASONING_SPLIT=1
+MINIMAX_RETRIES=2
+MINIMAX_RETRY_DELAY=2
+MINIMAX_MAX_INPUT_CHARS=30000
+MINIMAX_MAX_TOKENS=8192
+MINIMAX_SUMMARY_MAX_INPUT_CHARS=12000
+MINIMAX_SUMMARY_MAX_TOKENS=2048
+MINIMAX_DOC_MAX_INPUT_CHARS=30000
+MINIMAX_DOC_MAX_TOKENS=8192
+MINIMAX_DOC_NO_SPLIT_CHARS=7000
+MINIMAX_DOC_TARGET_CHUNK_CHARS=6000
+MINIMAX_DOC_MAX_CHUNKS=4
+LARK_DOC_MAX_PARAGRAPHS=240
+LARK_DOC_PARAGRAPH_MAX_CHARS=600
+```
 
 ## Feishu Base and Docs Output
 

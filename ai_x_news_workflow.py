@@ -30,6 +30,9 @@ Optional environment variables:
   LARK_BASE_URL        Optional Feishu Base URL for notification messages
   LARK_CREATE_DOCS     Set to 1 to create one Feishu doc per article
   LARK_CLI_PATH        lark-cli path, defaults to /opt/homebrew/bin/lark-cli
+  MINIMAX_API_KEY      Optional MiniMax API key for AI summary/doc formatting
+  MINIMAX_API_URL      Optional MiniMax chat-completions endpoint
+  MINIMAX_MODEL        Optional MiniMax model name
   MAX_RESULTS          Number of results per source
   MIN_SCORE            Deprecated compatibility setting; scoring no longer filters items
   STATE_DB             SQLite database path for deduplication
@@ -58,6 +61,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import minimax_processor
 
 
 DEFAULT_RSS_FEEDS = [
@@ -259,6 +264,7 @@ class NewsItem:
     fetch_status: str = ""
     original_url: str = ""
     author_follow_status: str = "未识别"
+    doc_body: str = ""
 
 
 def load_dotenv(path: Path) -> None:
@@ -400,6 +406,15 @@ def strip_html(value: str) -> str:
     value = re.sub(r"(?s)<[^>]+>", " ", value)
     value = re.sub(r"\s+", " ", value)
     return value.strip()
+
+
+def strip_html_preserve_lines(value: str) -> str:
+    value = html.unescape(value or "")
+    value = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "\n", value)
+    value = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", value)
+    value = re.sub(r"(?s)<[^>]+>", " ", value)
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in value.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
 
 
 def truncate(value: str, limit: int) -> str:
@@ -776,7 +791,7 @@ def read_x_status_from_visible_card(status_url: str, session: str, min_text_char
         value = result.get("value")
         article = json.loads(value) if isinstance(value, str) else value if isinstance(value, dict) else {}
         title = strip_html(str(article.get("title", "")))
-        text = strip_html(str(article.get("text", "")))
+        text = strip_html_preserve_lines(str(article.get("text", "")))
         resolved_url = str(article.get("url", "")).strip() or status_url
         author_follow_status = normalize_author_follow_status(article.get("author_follow_status", ""))
         if not webbridge_url_matches_status(resolved_url, status_url):
@@ -855,7 +870,7 @@ def read_nested_x_article_from_current_status(
         value = result.get("value")
         article = json.loads(value) if isinstance(value, str) else value if isinstance(value, dict) else {}
         title = strip_html(str(article.get("title", "")))
-        text = strip_html(str(article.get("text", "")))
+        text = strip_html_preserve_lines(str(article.get("text", "")))
         resolved_url = str(article.get("url", "")).strip() or current_url
         author_follow_status = normalize_author_follow_status(article.get("author_follow_status", ""))
         text_chars = text_char_count(text)
@@ -978,6 +993,22 @@ def debug_webbridge_x_candidates() -> int:
     return 0
 
 
+def debug_webbridge_x_status(url: str) -> int:
+    ensure_webbridge_ready()
+    session = webbridge_run_session()
+    min_text_chars = int(os.environ.get("WEBBRIDGE_X_MIN_TEXT_CHARS", str(DEFAULT_WEBBRIDGE_X_MIN_TEXT_CHARS)))
+    webbridge_command(
+        "navigate",
+        {"url": url, "newTab": True, "group_title": "X正文抓取调试"},
+        session=session,
+        timeout=45,
+    )
+    time.sleep(6)
+    article = read_webbridge_article(url, session, min_text_chars)
+    print(json.dumps(article or {}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def read_webbridge_article(article_url: str, session: str, min_text_chars: int) -> dict[str, str] | None:
     if not article_url:
         return None
@@ -1020,7 +1051,7 @@ def read_webbridge_article(article_url: str, session: str, min_text_chars: int) 
             else:
                 article = {}
             title = strip_html(str(article.get("title", "")))
-            text = strip_html(str(article.get("text", "")))
+            text = strip_html_preserve_lines(str(article.get("text", "")))
             resolved_url = str(article.get("url", "")).strip() or read_url
             author_follow_status = normalize_author_follow_status(article.get("author_follow_status", ""))
             if is_x_status_url(read_url) and not webbridge_url_matches_status(resolved_url, article_url):
@@ -1263,6 +1294,7 @@ WEBBRIDGE_X_CLICK_NESTED_ARTICLE_CARD_JS = r"""
 WEBBRIDGE_X_STATUS_EXTRACT_JS = r"""
 (() => {
   const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const cleanLine = (value) => (value || '').replace(/[\t\r\f\v ]+/g, ' ').trim();
   const statusId = (() => {
     const match = location.pathname.match(/(?:\/status\/|\/i\/web\/status\/)(\d+)/);
     return match ? match[1] : '';
@@ -1329,15 +1361,34 @@ WEBBRIDGE_X_STATUS_EXTRACT_JS = r"""
   const tweetText = clean([...article.querySelectorAll('[data-testid="tweetText"]')]
     .map((node) => node.innerText || node.textContent || '')
     .join('\n'));
-  const lines = clean(article.innerText || article.textContent || '')
+  const rawLines = (article.innerText || article.textContent || '')
     .split(/\n+/)
-    .map(clean)
+    .map(cleanLine)
     .filter(Boolean)
-    .filter((line) => !/^(@[\w_]+|·|Show more|显示更多|查看更多|Translate post|Post your reply|回复|Quote|Conversation|Article)$/i.test(line))
-    .filter((line) => !/^(\d+|[\d,.]+[KMW万]?)(\s+(\d+|[\d,.]+[KMW万]?)){0,5}$/.test(line))
-    .filter((line) => !/^(Views|likes|reposts|quotes|bookmarks|Made with AI)$/i.test(line));
-  const visible = lines.join('\n');
-  const text = tweetText && visible.includes(tweetText) ? visible : [tweetText, visible].filter(Boolean).join('\n');
+  const isMetric = (line) => /^(\d+|[\d,.]+[KMW万]?|[\d,.]+)$/.test(line);
+  const isNoise = (line) => (
+    /^(@[\w_]+|·|Show more|显示更多|查看更多|Translate post|Post your reply|回复|Quote|Conversation|Article|See new posts)$/i.test(line)
+    || /^(Views|likes|reposts|quotes|bookmarks|Made with AI)$/i.test(line)
+  );
+  const isStop = (line) => (
+    /^Want to publish your own Article\?/i.test(line)
+    || /^\d{1,2}:\d{2}\s*(AM|PM)\s*·/i.test(line)
+    || /^(Relevant|相关用户|相关的人)$/i.test(line)
+  );
+  const firstHandle = rawLines.findIndex((line) => /^@[\w_]+$/.test(line));
+  const startIndex = firstHandle >= 0 ? firstHandle + 1 : 0;
+  const visibleLines = [];
+  for (const line of rawLines.slice(startIndex)) {
+    if (isStop(line)) break;
+    if (isNoise(line)) continue;
+    if (isMetric(line) && visibleLines.length <= 1) continue;
+    visibleLines.push(line);
+  }
+  while (visibleLines.length && (isMetric(visibleLines[visibleLines.length - 1]) || isNoise(visibleLines[visibleLines.length - 1]))) {
+    visibleLines.pop();
+  }
+  const visible = visibleLines.join('\n');
+  const text = tweetText && !visible.includes(tweetText) ? [tweetText, visible].filter(Boolean).join('\n') : visible;
   const canonical = location.href;
   return JSON.stringify({title, text, url: canonical, author_follow_status});
 })()
@@ -1480,12 +1531,13 @@ def build_webbridge_x_items(limit: int) -> list[NewsItem]:
         article_body = post.get("article_body", "")
         summary_source = article_body or article_text
         text = f"{article_title}\n{summary_source}".strip()
+        summary, doc_body = process_article_with_ai(article_title or text, summary_source or text)
         items.append(
             NewsItem(
                 item_id=stable_id("X-WebBridge-Article", post.get("article_url", ""), article_title),
                 source=f"X 首页 / {author} {handle}".strip(),
                 title=truncate(article_title or text, 110),
-                summary=make_article_summary(summary_source or text),
+                summary=summary,
                 published_at=post.get("published_at", ""),
                 url=post.get("article_url", "") or post.get("url", ""),
                 score=0,
@@ -1495,9 +1547,27 @@ def build_webbridge_x_items(limit: int) -> list[NewsItem]:
                 fetch_status=post.get("fetch_status", ""),
                 original_url=post.get("article_url", "") or post.get("url", ""),
                 author_follow_status=normalize_author_follow_status(post.get("author_follow_status", "")),
+                doc_body=doc_body,
             )
         )
     return items
+
+
+def process_article_with_ai(title: str, body: str) -> tuple[str, str]:
+    fallback_summary = make_article_summary(body or title)
+    fallback_doc_body = body or title
+    if os.environ.get("MINIMAX_ENABLE", "1").strip() == "0":
+        return fallback_summary, fallback_doc_body
+    if not os.environ.get("MINIMAX_API_KEY", "").strip():
+        return fallback_summary, fallback_doc_body
+    ai_payload = minimax_processor.process_article(title, body)
+    if ai_payload.summary_error:
+        print(f"MiniMax summary failed for {truncate(title, 80)}, using local summary fallback: {ai_payload.summary_error}", file=sys.stderr)
+    if ai_payload.doc_body_error:
+        print(f"MiniMax doc formatting failed for {truncate(title, 80)}, using original body fallback: {ai_payload.doc_body_error}", file=sys.stderr)
+    summary = strip_html(ai_payload.summary).strip() or fallback_summary
+    doc_body = strip_html_preserve_lines(ai_payload.doc_body).strip() or fallback_doc_body
+    return truncate_min_chars(summary, 500, 160), doc_body
 
 
 def make_article_summary(text: str) -> str:
@@ -1529,9 +1599,10 @@ def truncate_min_chars(value: str, max_chars: int, min_chars: int) -> str:
     if len(value) <= max_chars:
         return value
     cut = value[:max_chars].rstrip()
-    punctuation = max(cut.rfind(mark) for mark in ("。", "！", "？", ".", "!", "?"))
+    punctuation = max(cut.rfind(mark) for mark in ("。", "！", "？", "；", "：", "，", ".", "!", "?", ";", ":", ","))
     if punctuation >= min_chars:
-        cut = cut[: punctuation + 1]
+        return cut[: punctuation + 1]
+    cut = cut[: max_chars - 1].rstrip() + "…"
     return cut
 
 
@@ -1673,6 +1744,59 @@ def xml_paragraphs(value: str, *, max_paragraphs: int = 24, max_chars: int = 420
     return paragraphs[:max_paragraphs] or [text[:max_chars]]
 
 
+def flush_doc_list(lines: list[str], ordered: bool, output: list[str]) -> None:
+    if not lines:
+        return
+    tag = "ol" if ordered else "ul"
+    items = "".join(f"<li>{xml_text(line)}</li>" for line in lines)
+    output.append(f"<{tag}>{items}</{tag}>")
+    lines.clear()
+
+
+def doc_body_xml(value: str) -> str:
+    text = strip_html_preserve_lines(value)
+    max_paragraphs = int(os.environ.get("LARK_DOC_MAX_PARAGRAPHS", "240"))
+    max_chars = int(os.environ.get("LARK_DOC_PARAGRAPH_MAX_CHARS", "600"))
+    output: list[str] = []
+    list_lines: list[str] = []
+    list_ordered = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            flush_doc_list(list_lines, list_ordered, output)
+            continue
+
+        heading = re.match(r"^(#{1,3})\s+(.+)$", line)
+        bullet = re.match(r"^[-*]\s+(.+)$", line)
+        numbered = re.match(r"^\d+[.、]\s+(.+)$", line)
+
+        if heading:
+            flush_doc_list(list_lines, list_ordered, output)
+            level = len(heading.group(1))
+            tag = "h2" if level == 1 else "h3"
+            output.append(f"<{tag}>{xml_text(heading.group(2))}</{tag}>")
+        elif bullet:
+            if list_lines and list_ordered:
+                flush_doc_list(list_lines, list_ordered, output)
+            list_ordered = False
+            list_lines.append(bullet.group(1).strip())
+        elif numbered:
+            if list_lines and not list_ordered:
+                flush_doc_list(list_lines, list_ordered, output)
+            list_ordered = True
+            list_lines.append(numbered.group(1).strip())
+        else:
+            flush_doc_list(list_lines, list_ordered, output)
+            for paragraph in xml_paragraphs(line, max_paragraphs=max_paragraphs, max_chars=max_chars):
+                output.append(f"<p>{xml_text(paragraph)}</p>")
+        if len(output) >= max_paragraphs:
+            break
+
+    flush_doc_list(list_lines, list_ordered, output)
+    return "\n".join(output) or f"<p>{xml_text(text[:max_chars])}</p>"
+
+
 def compact_doc_title(value: str) -> str:
     value = re.sub(r"\s+", " ", strip_html(value)).strip()
     value = re.sub(r"\s*/\s*X$", "", value)
@@ -1700,7 +1824,7 @@ def lark_doc_meta_table(item: NewsItem) -> str:
 
 
 def article_detail_text(item: NewsItem) -> str:
-    body = item.article_body or item.summary or item.title
+    body = item.doc_body or item.article_body or item.summary or item.title
     body = re.sub(r"\s+", " ", strip_html(body)).strip()
     sections = [
         f"标题：{item.title}",
@@ -1714,9 +1838,8 @@ def article_detail_text(item: NewsItem) -> str:
 
 def lark_doc_content(item: NewsItem) -> str:
     title = compact_doc_title(item.title)
-    body = truncate_min_chars(item.article_body or item.summary or item.title, 7000, 1200)
-    paragraphs = xml_paragraphs(body)
-    paragraph_xml = "\n".join(f"<p>{xml_text(paragraph)}</p>" for paragraph in paragraphs)
+    body = item.doc_body or item.article_body or item.summary or item.title
+    body_xml = doc_body_xml(body)
     source_url = item.original_url or item.url
     return "\n".join(
         [
@@ -1729,7 +1852,7 @@ def lark_doc_content(item: NewsItem) -> str:
             "<h2>关键信息</h2>",
             lark_doc_meta_table(item),
             "<h2>正文整理</h2>",
-            paragraph_xml,
+            body_xml,
             "<hr/>",
             "<h2>原始来源</h2>",
             f"<bookmark name=\"打开原始页面\" href=\"{html.escape(source_url, quote=True)}\"></bookmark>" if source_url else "<p>原始链接缺失。</p>",
@@ -1979,6 +2102,49 @@ def format_feishu_text(
     return "\n".join(lines).strip()
 
 
+def feishu_link_text(text: str, href: str) -> dict[str, str]:
+    return {"tag": "a", "text": text, "href": href} if href else {"tag": "text", "text": text}
+
+
+def format_feishu_post_content(
+    items: list[NewsItem],
+    errors: list[str],
+    wrote_base: bool = False,
+    base_status: str = "",
+) -> dict[str, Any]:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    title = f"{digest_title(items)}（{now}）"
+    content: list[list[dict[str, str]]] = []
+    if not items:
+        content.append([{"tag": "text", "text": "本轮没有发现达到阈值的新内容。"}])
+        if errors:
+            content.append([{"tag": "text", "text": f"部分来源抓取失败：{len(errors)} 个"}])
+        return {"zh_cn": {"title": title, "content": content}}
+
+    for index, item in enumerate(items, start=1):
+        title_url = item.doc_url or item.url or item.original_url
+        content.extend(
+            [
+                [{"tag": "text", "text": f"No.{index}"}],
+                [
+                    {"tag": "text", "text": "1. 【标题】"},
+                    feishu_link_text(item.title, title_url),
+                ],
+                [{"tag": "text", "text": f"2. 【AI摘要】:{item_summary(item)}"}],
+                [{"tag": "text", "text": f"3. 【信息标签】：{article_keywords(item)}"}],
+                [{"tag": "text", "text": ""}],
+            ]
+        )
+    if wrote_base and items:
+        content.append([{"tag": "text", "text": f"已写入飞书多维表格：{len(items)} 条。"}])
+    if base_status:
+        for line in base_status.splitlines():
+            content.append([{"tag": "text", "text": line}])
+    if errors:
+        content.append([{"tag": "text", "text": f"注：本轮有 {len(errors)} 个来源抓取失败，已自动跳过。"}])
+    return {"zh_cn": {"title": title, "content": content}}
+
+
 def feishu_signature(secret: str, timestamp: str) -> str:
     string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
     digest = hmac.new(string_to_sign, b"", digestmod=hashlib.sha256).digest()
@@ -1987,6 +2153,15 @@ def feishu_signature(secret: str, timestamp: str) -> str:
 
 def send_to_feishu(webhook_url: str, text: str, secret: str | None = None) -> dict[str, Any]:
     payload: dict[str, Any] = {"msg_type": "text", "content": {"text": text}}
+    if secret:
+        timestamp = str(int(time.time()))
+        payload["timestamp"] = timestamp
+        payload["sign"] = feishu_signature(secret, timestamp)
+    return request_json(webhook_url, method="POST", payload=payload)
+
+
+def send_post_to_feishu(webhook_url: str, post: dict[str, Any], secret: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"msg_type": "post", "content": {"post": post}}
     if secret:
         timestamp = str(int(time.time()))
         payload["timestamp"] = timestamp
@@ -2008,6 +2183,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print raw visible X tweet/article candidate data from the active X tab and exit.",
     )
+    parser.add_argument(
+        "--debug-x-status-url",
+        default="",
+        help="Open one X status URL, extract its cleaned article body, print JSON, and exit.",
+    )
     return parser.parse_args()
 
 
@@ -2016,6 +2196,8 @@ def main() -> int:
     load_dotenv(Path(args.env_file))
     if args.debug_webbridge_x_candidates:
         return debug_webbridge_x_candidates()
+    if args.debug_x_status_url:
+        return debug_webbridge_x_status(args.debug_x_status_url)
 
     webhook_url = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
     if not args.dry_run and not webhook_url:
@@ -2066,9 +2248,9 @@ def main() -> int:
         if args.dry_run:
             print(digest)
         else:
-            response = send_to_feishu(
+            response = send_post_to_feishu(
                 webhook_url,
-                digest,
+                format_feishu_post_content(fresh_items, errors, wrote_base=wrote_base, base_status=base_status),
                 os.environ.get("FEISHU_SECRET", "").strip() or None,
             )
             print(json.dumps(response, ensure_ascii=False))
