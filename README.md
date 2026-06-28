@@ -247,6 +247,20 @@ cp com.local.ai-x-news.plist ~/Library/LaunchAgents/com.local.ai-x-news.plist
 launchctl load ~/Library/LaunchAgents/com.local.ai-x-news.plist
 ```
 
+同步开发目录到执行目录：
+
+```bash
+python3 scripts/sync_runtime.py
+```
+
+脚本会把当前仓库代码和 `.env` 同步到 `~/.ai-news-workflow/`，并自动保留执行端专属的 `STATE_DB=/Users/your-name/.ai-news-workflow/ai_news_state.sqlite3` 和 MiniMax 调试日志路径。它也会移除已废弃的 `MINIMAX_REASONING_SPLIT`，避免执行端继续使用旧参数。
+
+只检查代码是否一致：
+
+```bash
+python3 scripts/sync_runtime.py --check
+```
+
 查看运行状态：
 
 ```bash

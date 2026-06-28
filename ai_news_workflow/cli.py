@@ -1567,8 +1567,22 @@ def process_article_with_ai(title: str, body: str) -> tuple[str, str]:
     fallback_summary = make_article_summary(body or title)
     fallback_doc_body = body or title
     if os.environ.get("MINIMAX_ENABLE", "1").strip() == "0":
+        minimax_processor.log_event(
+            "minimax_skipped",
+            reason="disabled",
+            title=title,
+            input_chars=len(body or title),
+            fallback_doc_chars=len(fallback_doc_body),
+        )
         return fallback_summary, fallback_doc_body
     if not os.environ.get("MINIMAX_API_KEY", "").strip():
+        minimax_processor.log_event(
+            "minimax_skipped",
+            reason="missing_api_key",
+            title=title,
+            input_chars=len(body or title),
+            fallback_doc_chars=len(fallback_doc_body),
+        )
         return fallback_summary, fallback_doc_body
     ai_payload = minimax_processor.process_article(title, body)
     if ai_payload.summary_error:
@@ -1577,6 +1591,17 @@ def process_article_with_ai(title: str, body: str) -> tuple[str, str]:
         print(f"MiniMax doc formatting failed for {truncate(title, 80)}, using original body fallback: {ai_payload.doc_body_error}", file=sys.stderr)
     summary = strip_html(ai_payload.summary).strip() or fallback_summary
     doc_body = strip_html_preserve_lines(ai_payload.doc_body).strip() or fallback_doc_body
+    minimax_processor.log_event(
+        "minimax_article_result",
+        title=title,
+        input_chars=len(body or title),
+        summary_chars=len(summary),
+        doc_body_chars=len(doc_body),
+        used_ai_summary=bool(ai_payload.summary.strip()) and not ai_payload.summary_error,
+        used_ai_doc_body=bool(ai_payload.doc_body.strip()) and not ai_payload.doc_body_error,
+        summary_error=ai_payload.summary_error,
+        doc_body_error=ai_payload.doc_body_error,
+    )
     return truncate_min_chars(summary, 500, 160), doc_body
 
 
@@ -1849,6 +1874,16 @@ def article_detail_text(item: NewsItem) -> str:
 def lark_doc_content(item: NewsItem) -> str:
     title = compact_doc_title(item.title)
     body = item.doc_body or item.article_body or item.summary or item.title
+    minimax_processor.log_event(
+        "lark_doc_body_selected",
+        title=item.title,
+        url=item.original_url or item.url,
+        has_doc_body=bool(item.doc_body),
+        doc_body_chars=len(item.doc_body or ""),
+        article_body_chars=len(item.article_body or ""),
+        selected_body_chars=len(body),
+        selected_body_has_markdown=bool(re.search(r"(?m)^(#{1,3}\s+|[-*]\s+|\d+[.、]\s+)", body or "")),
+    )
     body_xml = doc_body_xml(body)
     source_url = item.original_url or item.url
     return "\n".join(

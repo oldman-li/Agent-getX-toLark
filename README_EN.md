@@ -202,6 +202,20 @@ launchctl load ~/Library/LaunchAgents/com.local.ai-x-news.plist
 launchctl print gui/$(id -u)/com.local.ai-x-news
 ```
 
+Sync the development checkout into the macOS runtime directory:
+
+```bash
+python3 scripts/sync_runtime.py
+```
+
+The script copies the current code and `.env` into `~/.ai-news-workflow/`, while preserving runtime-specific paths such as `STATE_DB=/Users/your-name/.ai-news-workflow/ai_news_state.sqlite3` and the MiniMax debug log path. It also removes the deprecated `MINIMAX_REASONING_SPLIT` key from the runtime env.
+
+Check whether runtime code matches the repo:
+
+```bash
+python3 scripts/sync_runtime.py --check
+```
+
 Windows Task Scheduler:
 
 ```text

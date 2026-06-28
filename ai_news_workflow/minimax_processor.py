@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -62,6 +63,7 @@ def process_summary(title: str, body: str) -> str:
         prompt,
         max_tokens=int(os.environ.get("MINIMAX_SUMMARY_MAX_TOKENS", "2048")),
         response_format=False,
+        debug_context={"phase": "summary", "title": title, "input_chars": len(source_body)},
     )
     summary = strip_html(clean_markdown_response(run_chat_completion(payload))).strip()
     if not summary:
@@ -70,6 +72,7 @@ def process_summary(title: str, body: str) -> str:
             f"请用 180-260 个中文字符摘要下面内容，不要返回 JSON，不要代码块。\n\n标题：{title}\n\n正文：{source_body}",
             max_tokens=int(os.environ.get("MINIMAX_SUMMARY_MAX_TOKENS", "2048")),
             response_format=False,
+            debug_context={"phase": "summary_retry_empty", "title": title, "input_chars": len(source_body)},
         )
         summary = strip_html(clean_markdown_response(run_chat_completion(retry_payload))).strip()
     if not summary:
@@ -115,6 +118,7 @@ def format_doc_chunk(title: str, body: str, *, index: int, total: int) -> str:
         prompt,
         max_tokens=int(os.environ.get("MINIMAX_DOC_MAX_TOKENS", os.environ.get("MINIMAX_MAX_TOKENS", "8192"))),
         response_format=False,
+        debug_context={"phase": "doc_chunk", "title": title, "chunk_index": index, "chunk_total": total, "input_chars": len(body)},
     )
     formatted = clean_markdown_response(run_chat_completion(payload))
     if not formatted:
@@ -129,6 +133,7 @@ def format_doc_chunk(title: str, body: str, *, index: int, total: int) -> str:
             retry_prompt,
             max_tokens=int(os.environ.get("MINIMAX_DOC_MAX_TOKENS", os.environ.get("MINIMAX_MAX_TOKENS", "8192"))),
             response_format=False,
+            debug_context={"phase": "doc_chunk_retry_empty", "title": title, "chunk_index": index, "chunk_total": total, "input_chars": len(body)},
         )
         formatted = clean_markdown_response(run_chat_completion(retry_payload))
     if not formatted:
@@ -146,6 +151,7 @@ def format_doc_chunk(title: str, body: str, *, index: int, total: int) -> str:
             retry_prompt,
             max_tokens=int(os.environ.get("MINIMAX_DOC_MAX_TOKENS", os.environ.get("MINIMAX_MAX_TOKENS", "8192"))),
             response_format=False,
+            debug_context={"phase": "doc_chunk_retry_too_short", "title": title, "chunk_index": index, "chunk_total": total, "input_chars": len(body)},
         )
         formatted = clean_markdown_response(run_chat_completion(retry_payload))
     if doc_body_too_short(formatted, body):
@@ -215,6 +221,7 @@ def build_chat_payload(
     *,
     max_tokens: int,
     response_format: bool,
+    debug_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": os.environ.get("MINIMAX_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
@@ -228,6 +235,8 @@ def build_chat_payload(
     }
     if response_format and os.environ.get("MINIMAX_RESPONSE_FORMAT", "0").strip() == "1":
         payload["response_format"] = {"type": "json_object"}
+    if debug_context:
+        payload["__debug_context"] = debug_context
     return payload
 
 
@@ -236,25 +245,127 @@ def run_chat_completion(payload: dict[str, Any]) -> str:
     api_url = os.environ.get("MINIMAX_API_URL", DEFAULT_API_URL).strip() or DEFAULT_API_URL
     timeout = int(os.environ.get("MINIMAX_TIMEOUT", "90"))
     attempts = max(1, int(os.environ.get("MINIMAX_RETRIES", "2")))
+    debug_context = payload.get("__debug_context", {})
+    api_payload = {key: value for key, value in payload.items() if not key.startswith("__")}
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
+            log_event(
+                "minimax_request",
+                attempt=attempt,
+                api_url=api_url,
+                timeout=timeout,
+                context=debug_context,
+                payload=payload_for_log(api_payload),
+            )
             result = request_json(
                 api_url,
                 method="POST",
                 headers={"Authorization": f"Bearer {api_key}"},
-                payload=payload,
+                payload=api_payload,
                 timeout=timeout,
             )
             content = extract_chat_message_content(result)
+            log_event(
+                "minimax_response",
+                attempt=attempt,
+                context=debug_context,
+                content_chars=len(content),
+                content=content,
+                response_meta=response_meta_for_log(result),
+            )
             if content.strip():
                 return content
             last_error = RuntimeError("MiniMax returned empty content")
         except Exception as exc:
             last_error = exc
+            log_event(
+                "minimax_error",
+                attempt=attempt,
+                context=debug_context,
+                error_type=exc.__class__.__name__,
+                error=str(exc),
+            )
         if attempt < attempts:
             time.sleep(float(os.environ.get("MINIMAX_RETRY_DELAY", "2")))
     raise last_error or RuntimeError("MiniMax request failed")
+
+
+def minimax_log_path() -> Path:
+    configured = os.environ.get("MINIMAX_LOG_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    state_db = os.environ.get("STATE_DB", "").strip()
+    if state_db:
+        return Path(state_db).expanduser().parent / "minimax_debug.jsonl"
+    return Path("runtime") / "minimax_debug.jsonl"
+
+
+def log_event(event: str, **fields: Any) -> None:
+    if os.environ.get("MINIMAX_LOG_ENABLE", "1").strip() == "0":
+        return
+    try:
+        path = minimax_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "event": event,
+            **sanitize_for_log(fields),
+        }
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        return
+
+
+def sanitize_for_log(value: Any) -> Any:
+    max_chars = max(200, int(os.environ.get("MINIMAX_LOG_MAX_CHARS", "20000")))
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if re.search(r"(api[_-]?key|access[_-]?token|bearer|secret|authorization)", key_text, re.I):
+                cleaned[key_text] = "<redacted>"
+            else:
+                cleaned[key_text] = sanitize_for_log(item)
+        return cleaned
+    if isinstance(value, list):
+        return [sanitize_for_log(item) for item in value]
+    if isinstance(value, str):
+        if len(value) > max_chars:
+            return value[:max_chars] + f"...<truncated {len(value) - max_chars} chars>"
+        return value
+    return value
+
+
+def payload_for_log(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "model": payload.get("model"),
+        "thinking": payload.get("thinking"),
+        "temperature": payload.get("temperature"),
+        "max_completion_tokens": payload.get("max_completion_tokens"),
+        "response_format": payload.get("response_format"),
+        "messages": [
+            {
+                "role": message.get("role"),
+                "content_chars": len(str(message.get("content", ""))),
+                "content": message.get("content", ""),
+            }
+            for message in payload.get("messages", [])
+            if isinstance(message, dict)
+        ],
+    }
+
+
+def response_meta_for_log(result: dict[str, Any]) -> dict[str, Any]:
+    choices = result.get("choices")
+    first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    return {
+        "id": result.get("id"),
+        "model": result.get("model"),
+        "usage": result.get("usage"),
+        "finish_reason": first_choice.get("finish_reason") if isinstance(first_choice, dict) else None,
+    }
 
 
 def request_json(
@@ -318,7 +429,7 @@ def parse_json_object(value: str) -> dict[str, Any]:
 
 def clean_markdown_response(value: str) -> str:
     text = strip_think(value)
-    fenced = re.search(r"```(?:markdown|md)?\s*(.*?)\s*```", text, re.DOTALL)
+    fenced = re.fullmatch(r"\s*```(?:markdown|md)?\s*(.*?)\s*```\s*", text, re.DOTALL)
     if fenced:
         text = fenced.group(1)
     return strip_html_preserve_lines(text)

@@ -60,3 +60,29 @@ Use this structure for every future bugfix:
 - `Fix`: No code change. Ran a targeted single-link workflow using the existing extraction, MiniMax, Feishu Docs/Base, webhook, and SQLite marking functions.
 - `Verification`: The workflow resolved the Article to `https://x.com/0xDepressionn/status/2055999112470839383`, extracted 11,196 body characters, generated a 237-character MiniMax summary, created Feishu doc `https://my.feishu.cn/docx/RWXPdvxPTowSsfxCzytcnnvJngd`, and received Feishu webhook success JSON.
 - `Regression Guard`: Keep this URL as a manual smoke-test candidate for nested Article handling, especially after WebBridge DOM selector changes.
+
+### BUG-20260628-04: Feishu Docs silently used original-body fallback when MiniMax was not enabled
+
+- `Date`: 2026-06-28
+- `Status`: fixed and monitoring
+- `Severity`: medium
+- `Area`: MiniMax processing, Feishu Docs publishing, runtime logging
+- `Symptom`: The latest scheduled workflow created Feishu documents whose body had no clear formatting and looked like flat original paragraphs.
+- `Reproduction`: Inspecting `/Users/wenke/.ai-news-workflow/.env` showed no `MINIMAX_API_KEY` and no explicit `MINIMAX_ENABLE=1`. In that state the workflow falls back to local summaries and original article bodies, so Docs creation still succeeds but the body is not MiniMax-formatted Markdown.
+- `Root Cause`: The MiniMax fallback path had poor observability. Missing keys, request failures, empty responses, or too-short document bodies were only partially visible through stderr, making it hard to inspect the actual request, response, and selected document body source.
+- `Fix`: Added MiniMax JSONL debug logging for `minimax_skipped`, `minimax_request`, `minimax_response`, `minimax_error`, `minimax_article_result`, and `lark_doc_body_selected`. Logs redact token/key/secret fields and are controlled by `MINIMAX_LOG_PATH`, `MINIMAX_LOG_ENABLE`, and `MINIMAX_LOG_MAX_CHARS`.
+- `Verification`: Python compilation passed. Configuration docs and `.env` template now document MiniMax logging variables. After the next production run, `/Users/wenke/.ai-news-workflow/minimax_debug.jsonl` can confirm whether the run missed a key, received a MiniMax response, and used AI-formatted content or fallback content for Feishu Docs.
+- `Regression Guard`: Future MiniMax or Feishu Docs publishing changes must preserve observable logs for skip reason, request, response, and final document body source.
+
+### BUG-20260628-05: MiniMax returned formatted Markdown but internal code fences were mistaken for the outer wrapper
+
+- `Date`: 2026-06-28
+- `Status`: fixed and verified
+- `Severity`: high
+- `Area`: `ai_news_workflow/minimax_processor.py`
+- `Symptom`: In a real dry-run, MiniMax returned roughly 6,000 characters of formatted Markdown for the document body, but the workflow still reported `MiniMax doc body too short` and fell back to the original article body.
+- `Reproduction`: Run dry-run against an X Article containing command examples in fenced code blocks. The MiniMax log showed `minimax_response.content_chars=6060`, but `minimax_article_result.used_ai_doc_body=false` with `input=5580, output=108`.
+- `Root Cause`: `clean_markdown_response` used `re.search` to unwrap any Markdown fence. When the formatted body contained a normal internal code block, the cleaner treated the first code block as the entire response and discarded the surrounding formatted document.
+- `Fix`: Changed Markdown fence unwrapping to `re.fullmatch`, so it only unwraps when the entire response is wrapped in a single markdown/md code fence. Internal code blocks are preserved.
+- `Verification`: A local regression sample confirms that Markdown with internal code blocks is no longer truncated, while fully fenced Markdown responses still unwrap correctly. A follow-up real dry-run no longer entered the too-short fallback.
+- `Regression Guard`: Future MiniMax response-cleaning changes must test both fully fenced responses and formatted Markdown containing internal code blocks.

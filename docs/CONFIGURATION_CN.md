@@ -112,10 +112,14 @@ FEISHU_WEBHOOK_URL=...
 | `MINIMAX_DOC_NO_SPLIT_CHARS` | 可选 | `7000` | 低于该长度不分块。 |
 | `MINIMAX_DOC_TARGET_CHUNK_CHARS` | 可选 | `6000` | 长文分块目标长度。 |
 | `MINIMAX_DOC_MAX_CHUNKS` | 可选 | `4` | 最大分块数量。 |
+| `MINIMAX_LOG_ENABLE` | 可选 | `1` | 是否记录 MiniMax 调试日志。 |
+| `MINIMAX_LOG_PATH` | 可选 | `./runtime/minimax_debug.jsonl` | MiniMax JSONL 调试日志路径。生产运行建议设为 `/Users/your-name/.ai-news-workflow/minimax_debug.jsonl`。 |
+| `MINIMAX_LOG_MAX_CHARS` | 可选 | `20000` | 单个日志字段最多保留字符数，防止长文日志无限增大。 |
 
 MiniMax-M3 请求会显式关闭 thinking：`thinking: {"type": "disabled"}`，并使用 `max_completion_tokens`。工作流不会发送 `reasoning_split`。
 
 当 `MINIMAX_ENABLE=0` 或 `MINIMAX_API_KEY` 为空时，工作流会降级到本地规则摘要和原始正文。
+降级、请求、响应和错误都会写入 `MINIMAX_LOG_PATH`，便于检查云文档正文到底来自 MiniMax 排版还是本地兜底。
 
 ## 飞书 Base 和 Docs
 

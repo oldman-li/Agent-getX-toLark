@@ -112,10 +112,14 @@ If you plan to enable MiniMax processing, review [MiniMax Token Plan](https://pl
 | `MINIMAX_DOC_NO_SPLIT_CHARS` | Optional | `7000` | Do not chunk documents below this size. |
 | `MINIMAX_DOC_TARGET_CHUNK_CHARS` | Optional | `6000` | Target chunk size for long documents. |
 | `MINIMAX_DOC_MAX_CHUNKS` | Optional | `4` | Maximum document chunks. |
+| `MINIMAX_LOG_ENABLE` | Optional | `1` | Enable MiniMax debug logging. |
+| `MINIMAX_LOG_PATH` | Optional | `./runtime/minimax_debug.jsonl` | MiniMax JSONL debug log path. For production launchd runs, use `/Users/your-name/.ai-news-workflow/minimax_debug.jsonl`. |
+| `MINIMAX_LOG_MAX_CHARS` | Optional | `20000` | Maximum characters kept per logged field. |
 
 MiniMax-M3 requests explicitly disable thinking with `thinking: {"type": "disabled"}` and use `max_completion_tokens`. The workflow does not send `reasoning_split`.
 
 When `MINIMAX_ENABLE=0` or `MINIMAX_API_KEY` is empty, the workflow falls back to local rule-based summaries and original article bodies.
+Skips, requests, responses, and errors are written to `MINIMAX_LOG_PATH`, so you can inspect whether a Feishu document came from MiniMax formatting or the local fallback.
 
 ## Feishu Base and Docs
 

@@ -60,3 +60,29 @@
 - `Fix`：无代码改动。使用现有抽取、MiniMax、Feishu Docs/Base、webhook 和 SQLite 标记函数跑了定向单链接工作流。
 - `Verification`：工作流解析到 Article `https://x.com/0xDepressionn/status/2055999112470839383`，抽取正文 11,196 字符，生成 237 字符 MiniMax 摘要，创建飞书文档 `https://my.feishu.cn/docx/RWXPdvxPTowSsfxCzytcnnvJngd`，并收到飞书 webhook success JSON。
 - `Regression Guard`：将该 URL 保留为嵌套 Article 处理的手动 smoke test，尤其是在 WebBridge DOM selector 改动后。
+
+### BUG-20260628-04：MiniMax 未启用时云文档静默使用原文兜底
+
+- `Date`：2026-06-28
+- `Status`：fixed and monitoring
+- `Severity`：medium
+- `Area`：MiniMax 处理、飞书 Docs 发布、运行日志
+- `Symptom`：最新定时工作流创建的飞书云文档正文没有明显排版痕迹，内容看起来像原文平铺段落。
+- `Reproduction`：检查生产运行目录 `/Users/wenke/.ai-news-workflow/.env`，未设置 `MINIMAX_API_KEY`，也未显式设置 `MINIMAX_ENABLE=1`。当前代码在缺少 key 时直接回退到本地摘要和原始正文，导致 Docs 创建仍成功，但正文不会经过 MiniMax Markdown 排版。
+- `Root Cause`：MiniMax 降级路径缺少可观测性。缺少 key、请求失败、空返回或正文过短时，只能从 stderr 看到少量信息，无法直接检查请求、返回、最终是否使用 AI 排版。
+- `Fix`：新增 MiniMax JSONL 调试日志。记录 `minimax_skipped`、`minimax_request`、`minimax_response`、`minimax_error`、`minimax_article_result` 和 `lark_doc_body_selected` 事件。日志会遮蔽 token/key/secret，并通过 `MINIMAX_LOG_PATH`、`MINIMAX_LOG_ENABLE`、`MINIMAX_LOG_MAX_CHARS` 控制。
+- `Verification`：语法编译通过。配置文档和 `.env` 模板补充 MiniMax 日志变量。下一次生产运行后可查看 `/Users/wenke/.ai-news-workflow/minimax_debug.jsonl`，确认是否缺少 key、是否收到 MiniMax 返回、飞书 Docs 使用的是 AI 排版正文还是 fallback 正文。
+- `Regression Guard`：后续任何 MiniMax 或飞书 Docs 发布改动，都必须保留“跳过原因、请求、响应、最终正文来源”的可观测日志。
+
+### BUG-20260628-05：MiniMax 已返回排版正文但内部代码块被误当成外层 Markdown fence
+
+- `Date`：2026-06-28
+- `Status`：fixed and verified
+- `Severity`：high
+- `Area`：`ai_news_workflow/minimax_processor.py`
+- `Symptom`：真实 dry-run 中 MiniMax 文档排版返回了 6000 字左右的 Markdown，但工作流仍提示 `MiniMax doc body too short`，最终飞书文档正文使用原文 fallback。
+- `Reproduction`：对包含命令示例代码块的 X Article 执行 dry-run。MiniMax 日志中 `minimax_response.content_chars` 为 6060，但 `minimax_article_result.used_ai_doc_body=false`，错误信息为 `input=5580, output=108`。
+- `Root Cause`：`clean_markdown_response` 使用 `re.search` 查找任意 Markdown fence。只要 MiniMax 返回正文里包含普通代码块，就会把第一个代码块内容误当成完整响应，丢弃代码块前后的全部排版正文。
+- `Fix`：将 Markdown fence 拆壳逻辑改为 `re.fullmatch`，只在“整个响应被一个 markdown/md 代码块包裹”时拆壳；正文内部代码块保持原样。
+- `Verification`：本地复现样例确认含内部代码块的 Markdown 不再被截断，完整外层 fenced Markdown 仍可正常拆壳。真实 dry-run 重新跑通后，MiniMax 文档排版不再进入 too-short fallback。
+- `Regression Guard`：后续修改 MiniMax 响应清洗逻辑时，必须同时测试“整个响应被代码块包裹”和“正文内部包含代码块”两种情况。
